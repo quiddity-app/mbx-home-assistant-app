@@ -1,0 +1,62 @@
+name: Mr Boxington cache
+version: "0.0.1"
+slug: mbx_cache
+description: A self-hosted build cache for mbx and mise, with its own database
+url: https://github.com/quiddity-app/mbx-home-assistant-app
+image: ghcr.io/quiddity-app/mbx-home-assistant-app
+arch:
+- aarch64
+- amd64
+stage: experimental
+startup: application
+boot: auto
+# Home Assistant's base image has its own init, in the form of the s6 overlay.
+init: false
+# Stopping gives PostgreSQL time to shut down cleanly.
+timeout: 30
+
+# Clients talk to the cache directly, so the port is published.
+ports:
+  8080/tcp: 8080
+ports_description:
+  8080/tcp: The cache's API, which mbx and mise connect to
+watchdog: http://[HOST]:[PORT:8080]/v1/status
+
+# It is a cache: what it holds can be rebuilt, and is large, so backups hold the
+# app's options and nothing else: not the blobs, nor the database that indexes
+# them (which a hot copy would tear anyway). After a restore the cache starts
+# empty.
+backup: hot
+backup_exclude:
+- blobs/*
+- postgres/*
+- tailscale/*
+
+options:
+  tokens: []
+  allow_anonymous: false
+  anonymous_read_namespaces: []
+  database_url: ""
+  max_size_gib: 20
+  retention_days: 30
+  tailscale_auth_key: ""
+  tailscale_hostname: mbx-cache
+  tailscale_https: true
+  log_level: info
+schema:
+  tokens:
+  - token: password
+    read:
+    - str
+    write:
+    - str
+  allow_anonymous: bool
+  anonymous_read_namespaces:
+  - str
+  database_url: password?
+  max_size_gib: int(0,)
+  retention_days: int(0,)
+  tailscale_auth_key: password?
+  tailscale_hostname: match(^[a-zA-Z0-9-]+$)
+  tailscale_https: bool
+  log_level: list(error|warn|info|debug|trace)

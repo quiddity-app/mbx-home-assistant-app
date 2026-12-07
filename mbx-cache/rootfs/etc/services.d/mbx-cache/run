@@ -1,0 +1,29 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+
+# shellcheck source=/dev/null
+source /usr/local/lib/mbx-cache-database
+
+# bashio prints a list as one line a value, so these are made into JSON arrays
+# here: the options' `tokens` as the cache's grants, and the namespaces as an
+# array. A secret goes in the environment and not on a command line.
+MBX_CACHE_TOKENS_JSON=$(bashio::config 'tokens' | jq --slurp --compact-output 'map(if type == "array" then .[] else . end)' 2> /dev/null || echo '[]')
+[[ -n "${MBX_CACHE_TOKENS_JSON}" ]] || MBX_CACHE_TOKENS_JSON='[]'
+MBX_CACHE_ANONYMOUS_READ_NAMESPACES_JSON=$(bashio::config 'anonymous_read_namespaces' | jq --slurp --raw-input --compact-output 'split("\n") | map(select(. != ""))')
+export MBX_CACHE_TOKENS_JSON MBX_CACHE_ANONYMOUS_READ_NAMESPACES_JSON
+MBX_CACHE_ALLOW_ANONYMOUS=$(bashio::config 'allow_anonymous')
+export MBX_CACHE_ALLOW_ANONYMOUS
+
+case "$(bashio::config 'log_level')" in
+  error | warn | info | debug | trace) level=$(bashio::config 'log_level') ;;
+  *) level=info ;;
+esac
+export RUST_LOG="mbx_cache=${level},tower_http=${level}"
+
+if [[ "${MBX_CACHE_TOKENS_JSON}" == '[]' && "${MBX_CACHE_ALLOW_ANONYMOUS}" != true \
+  && "${MBX_CACHE_ANONYMOUS_READ_NAMESPACES_JSON}" == '[]' ]]; then
+  bashio::log.warning "No tokens are configured, so nothing can use the cache yet."
+fi
+
+bashio::log.info "Starting the cache"
+exec mbx-cache

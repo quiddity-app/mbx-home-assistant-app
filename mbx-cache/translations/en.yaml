@@ -1,0 +1,39 @@
+configuration:
+  tokens:
+    name: Tokens
+    description: >-
+      Who may use the cache. Each token is a secret that clients send as a bearer token, with the namespaces it may read and write. A namespace is an exact name, `*`, or a prefix ending in `/*`, such as `acme/*`. Clients choose their namespace, which keeps one project's cache apart from another's. With no tokens and anonymous access off, nothing can connect, except to read any anonymous read namespaces.
+  allow_anonymous:
+    name: Allow anonymous access
+    description: >-
+      Only applies while no token is configured: then anyone who can reach the port may read and write every namespace. Once there is a token, anonymous clients can write nothing and read only the anonymous read namespaces. Only for a network you trust, and not with anything exposed to the internet.
+  anonymous_read_namespaces:
+    name: Anonymous read namespaces
+    description: >-
+      Namespaces that may be read without a token, such as `public/*`. Writing still needs a token.
+  database_url:
+    name: External database URL
+    description: >-
+      Leave empty to use the PostgreSQL that the app runs itself. Set a `postgres://` URL to use another server instead, in which case the app's own is not started.
+  log_level:
+    name: Log level
+    description: How much the cache writes to the log.
+  max_size_gib:
+    name: Maximum size (GiB)
+    description: >-
+      The most disk the cached blobs may use. Every hour the oldest are removed until the total is within it. 0 means no limit. Only the blobs are counted, not the database, which is small beside them.
+  retention_days:
+    name: Keep blobs for (days)
+    description: >-
+      Blobs written longer ago than this are removed. 0 keeps them until the size limit needs the space.
+  tailscale_auth_key:
+    name: Tailscale auth key
+    description: >-
+      Puts the cache on your tailnet, as its own node. Make a key in the Tailscale admin console (a reusable, tagged one is best), and leave this empty to stay off the tailnet. The node keeps its identity in the app's data once it has joined.
+  tailscale_hostname:
+    name: Tailscale hostname
+    description: The node's name on the tailnet.
+  tailscale_https:
+    name: Serve HTTPS on the tailnet
+    description: >-
+      Serve the cache with TLS on port 443 of the node, using the tailnet's certificate. Needs HTTPS certificates enabled for the tailnet, and mbx won't send a token over plain HTTP, so leave it on unless clients send no token. Without it, the cache is on port 8080 over plain TCP (still encrypted by Tailscale between nodes).

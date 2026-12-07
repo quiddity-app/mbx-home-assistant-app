@@ -1,0 +1,15 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# Sourced by the services that talk to the database: sets and exports
+# MBX_CACHE_DATABASE_URL, from the options or, by default, the app's own
+# PostgreSQL once it is up.
+
+if bashio::config.has_value 'database_url'; then
+  MBX_CACHE_DATABASE_URL=$(bashio::config 'database_url')
+else
+  until pg_isready --quiet --host /run/postgresql --username mbx_cache --dbname mbx_cache; do
+    sleep 1
+  done
+  MBX_CACHE_DATABASE_URL='postgres://mbx_cache@localhost/mbx_cache?host=/run/postgresql'
+fi
+export MBX_CACHE_DATABASE_URL
