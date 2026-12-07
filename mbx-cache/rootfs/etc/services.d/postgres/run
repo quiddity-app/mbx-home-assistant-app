@@ -1,0 +1,14 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# The app's own PostgreSQL, on a socket and nowhere else. With an external
+# database there is nothing for this to do, and it waits rather than failing,
+# which would stop the app.
+if bashio::config.has_value 'database_url'; then
+  exec sleep infinity
+fi
+# The cache is a client of this, and its connections are all local, so the
+# settings are those of a small server.
+exec s6-setuidgid postgres postgres -D /data/postgres \
+  -c listen_addresses= -c unix_socket_directories=/run/postgresql \
+  -c shared_buffers=64MB -c max_connections=64 -c jit=off \
+  -c logging_collector=off -c log_min_messages=warning

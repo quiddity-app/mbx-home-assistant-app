@@ -1,0 +1,10 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# If a service stops of its own accord, stop the whole app, so that Home
+# Assistant shows it as stopped rather than as running and doing nothing.
+# PostgreSQL exits 0 on the fast shutdown that a stop asks for, so any other
+# status, a signal's 256 included, is a crash.
+if [[ "$1" -ne 0 ]]; then
+  bashio::log.warning "A service stopped with status $1; stopping the app"
+  /run/s6/basedir/bin/halt
+fi

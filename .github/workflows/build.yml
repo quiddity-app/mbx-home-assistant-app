@@ -1,0 +1,137 @@
+name: Build
+
+# Builds the app's image and runs it, on ARM, which is what it is hosted on. On
+# main it also publishes the image for each architecture it supports, as one
+# multi-arch image under the app's version, which is what Home Assistant pulls
+# (see `image` in mbx-cache/config.yaml). A tag is never reused: a version that is
+# already published is built but left alone, so a change to the image needs a
+# new version.
+#
+# Publishing happens when a change to the app reaches main, or when this is run
+# by hand on main: a branch renamed to main, or a change that touches only other
+# files, is no push that this workflow sees, and nothing would be published.
+
+# `test` is a required check, so it must run, and report, on every pull request:
+# a workflow filtered out by `paths` reports nothing, and the check would wait for
+# ever on a pull request that touches only other files. Only the push, which
+# publishes, is filtered.
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+    paths:
+    - mbx-cache/**
+    - scripts/**
+    - .github/workflows/build.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    # Before the slow part: a Renovate pull request that moved only one of the
+    # mbx-cache pin and the app's version.
+    - run: scripts/check-version.sh
+    - run: docker build --tag mbx-cache-app:ci mbx-cache
+    - run: scripts/smoke-test.sh mbx-cache-app:ci
+
+  prepare:
+    # Never a pull request, and never a branch: a version is published from main.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      architectures: ${{ steps.config.outputs.architectures }}
+      image_name: ${{ steps.config.outputs.image_name }}
+      registry_prefix: ${{ steps.config.outputs.registry_prefix }}
+      version: ${{ steps.config.outputs.version }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - id: config
+      run: |
+        image=$(yq '.image' mbx-cache/config.yaml)
+        {
+          echo "architectures=$(yq -o=json -I=0 '.arch' mbx-cache/config.yaml)"
+          echo "image_name=${image##*/}"
+          echo "registry_prefix=${image%/*}"
+          echo "version=$(yq '.version' mbx-cache/config.yaml)"
+        } >> "$GITHUB_OUTPUT"
+    - id: matrix
+      uses: home-assistant/builder/actions/prepare-multi-arch-matrix@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+      with:
+        architectures: ${{ steps.config.outputs.architectures }}
+        image-name: ${{ steps.config.outputs.image_name }}
+        registry-prefix: ${{ steps.config.outputs.registry_prefix }}
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      # To sign what is published, keylessly.
+      id-token: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: home-assistant/builder/actions/build-image@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+      with:
+        arch: ${{ matrix.arch }}
+        image: ${{ matrix.image }}
+        context: mbx-cache
+        version: ${{ needs.prepare.outputs.version }}
+        image-tags: |
+          ${{ needs.prepare.outputs.version }}
+          latest
+        skip-existing: ${{ needs.prepare.outputs.version }}
+        labels: |
+          io.hass.type=app
+          io.hass.name=Mr Boxington cache
+          io.hass.description=A Mr Boxington build cache for Home Assistant
+          io.hass.url=https://github.com/${{ github.repository }}
+        push: true
+        container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+
+  manifest:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+      id-token: write
+    steps:
+    - uses: home-assistant/builder/actions/publish-multi-arch-manifest@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+      with:
+        architectures: ${{ needs.prepare.outputs.architectures }}
+        image-name: ${{ needs.prepare.outputs.image_name }}
+        registry-prefix: ${{ needs.prepare.outputs.registry_prefix }}
+        image-tags: |
+          ${{ needs.prepare.outputs.version }}
+          latest
+        skip-existing: ${{ needs.prepare.outputs.version }}
+        container-registry-password: ${{ secrets.GITHUB_TOKEN }}

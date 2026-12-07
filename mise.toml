@@ -1,0 +1,32 @@
+# Dev tooling for working on this repository. `mise run <task>`; `mise tasks`
+# lists them. `mise trust` once in a fresh checkout, so that mise reads this.
+[tools]
+jactionlint = "v2.7.1"
+shellcheck = "0.12.0"
+hadolint = "2.16.1"
+pinact = "5.0.2"
+
+[tasks.build]
+description = "Build the app's image for this machine. The first build compiles the cache, so it takes a while."
+run = "docker build --tag mbx-cache-app:dev mbx-cache"
+
+[tasks.test]
+description = "Check the version has a changelog entry, then run the image against a stand-in for the Supervisor: access, uploads, restarts and stopping"
+depends = ["build"]
+run = ["scripts/check-version.sh", "scripts/smoke-test.sh mbx-cache-app:dev"]
+
+[tasks.lint]
+description = "Lint the Dockerfile and the scripts"
+run = [
+  "hadolint mbx-cache/Dockerfile",
+  "shellcheck scripts/*.sh mbx-cache/rootfs/etc/cont-init.d/* mbx-cache/rootfs/etc/services.d/*/run mbx-cache/rootfs/etc/services.d/*/finish mbx-cache/rootfs/usr/local/lib/*",
+]
+
+[tasks.actions]
+description = "Check the actions in the workflows are pinned by hash"
+run = "pinact run --check"
+
+[tasks.check]
+description = "What CI checks, apart from publishing: the hooks, and the image run"
+depends = ["lint", "test"]
+run = "pre-commit run --all-files"

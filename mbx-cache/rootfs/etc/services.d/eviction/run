@@ -1,0 +1,60 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# Upstream never deletes a blob from filesystem storage and has no size limit,
+# so this keeps the cache within the options' bounds: blobs older than
+# `retention_days`, then the oldest until the total is within `max_size_gib`.
+# "Age" is when a blob was written, which is all the filesystem records
+# reliably. A blob taken from under a client is a cache miss and not an error,
+# and upstream drops its row the next time it is asked for.
+
+readonly BLOBS=/data/blobs/blobs
+days=$(bashio::config 'retention_days')
+max_gib=$(bashio::config 'max_size_gib')
+
+if [[ "${days}" -eq 0 && "${max_gib}" -eq 0 ]]; then
+  exec sleep infinity
+fi
+# shellcheck source=/dev/null
+source /usr/local/lib/mbx-cache-database
+
+# A blob written or removed while a pass walks the tree makes find exit non-zero,
+# which isn't worth stopping the app for.
+set +e
+while true; do
+  # The first pass waits too: nothing needs evicting just after a start.
+  sleep 3600
+  [[ -d "${BLOBS}" ]] || continue
+
+  if [[ "${days}" -gt 0 ]]; then
+    # Not what is being written now: -mmin leaves a blob upload alone.
+    find "${BLOBS}" -type f -mtime "+${days}" -mmin +10 -delete
+  fi
+
+  if [[ "${max_gib}" -gt 0 ]]; then
+    limit=$((max_gib * 1024 * 1024 * 1024))
+    used=$(find "${BLOBS}" -type f -printf '%s\n' | awk '{ total += $1 } END { printf "%.0f", total }')
+    if [[ "${used}" -gt "${limit}" ]]; then
+      bashio::log.info "The cache holds ${used} bytes, over its ${limit}: removing the oldest blobs"
+      # Oldest first, and not what is being written now.
+      while IFS=' ' read -r size path; do
+        [[ "${used}" -gt "${limit}" ]] || break
+        rm -f -- "${path}"
+        used=$((used - size))
+      done < <(find "${BLOBS}" -type f -mmin +10 -printf '%T@ %s %p\n' | sort -n | cut -d' ' -f2-)
+    fi
+  fi
+
+  # Only directories that have been empty a while, so that an upload that has
+  # just made one is left to use it.
+  find "${BLOBS}" -mindepth 1 -type d -empty -mmin +10 -delete
+
+  # The rows of blobs that have aged out go too. Upstream asks for this to be
+  # longer than the age blobs are removed at, so that a row seldom goes before
+  # its blob. It can: blobs are shared by digest, so another namespace uploading
+  # an evicted blob again renews the file and not this namespace's row. The
+  # cost is a miss.
+  if [[ "${days}" -gt 0 ]]; then
+    mbx-cache --sweep-metadata-older-than-days $((days + 1)) \
+      || bashio::log.warning "Sweeping the cache's metadata failed"
+  fi
+done
