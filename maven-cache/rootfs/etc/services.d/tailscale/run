@@ -1,0 +1,100 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# An embedded Tailscale node, so that the cache is reachable on a tailnet (from
+# a GitHub Actions runner that joins it, say) without publishing it anywhere
+# else. It runs in userspace networking, since an app has no TUN device, which
+# means nothing is routed: the node answers on the tailnet only for what
+# `tailscale serve` hands to the cache.
+#
+# The app is on the host's network, so the node's UDP port is the host's, and is
+# fixed: a peer behind a hard NAT can only connect directly to an address that
+# stays put, and tailscaled asks the router (UPnP, NAT-PMP, PCP) to forward that
+# one. Userspace networking also means no TUN device, so this node never touches
+# `tailscale0` or the state of another Tailscale on the same host.
+
+if ! bashio::config.has_value 'tailscale_auth_key'; then
+  bashio::log.info "No Tailscale auth key is set, so the cache is not on a tailnet"
+  exec sleep infinity
+fi
+
+readonly STATE=/data/tailscale
+readonly SOCKET=/run/tailscale/tailscaled.sock
+PORT=$(bashio::config 'tailscale_port')
+readonly PORT
+mkdir -p "${STATE}" /run/tailscale
+
+tailscaled --tun=userspace-networking --port="${PORT}" \
+  --state="${STATE}/tailscaled.state" --socket="${SOCKET}" --statedir="${STATE}" &
+pid=$!
+# A stop sends SIGTERM here, which is a clean stop for the daemon as well.
+stopping=false
+trap 'stopping=true; kill -TERM "${pid}" 2> /dev/null' TERM INT
+
+# The socket appears when the daemon is ready, if it is going to be.
+until [[ -S "${SOCKET}" ]]; do
+  kill -0 "${pid}" 2> /dev/null || exit 1
+  sleep 1
+done
+
+# A node that has already joined keeps its identity, so this only needs the key
+# the first time.
+declare -a up=(--socket="${SOCKET}" up --hostname="$(bashio::config 'tailscale_hostname')"
+  --auth-key="$(bashio::config 'tailscale_auth_key')")
+if ! tailscale "${up[@]}"; then
+  # The cache works without the tailnet, so a bad key mustn't stop the app.
+  bashio::log.error "Joining the tailnet failed: check the auth key"
+  kill -TERM "${pid}" 2> /dev/null || true
+  wait "${pid}" || true
+  [[ "${stopping}" == true ]] && exit 0
+  exec sleep infinity
+fi
+
+# Serve hands the tailnet's traffic to loopback port 8081, which on the host's
+# network is the host's: if the cache hasn't started, something else may hold
+# that port. So nothing is served until the cache itself answers.
+cache_answers() {
+  curl --silent --fail --max-time 2 --output /dev/null http://127.0.0.1:8081/_health
+}
+for _ in $(seq 1 120); do
+  cache_answers && break
+  kill -0 "${pid}" 2> /dev/null || exit 1
+  sleep 1
+done
+if ! cache_answers; then
+  bashio::log.error "The cache isn't answering on port 8081, so it is not served on the tailnet"
+  kill -TERM "${pid}" 2> /dev/null || true
+  wait "${pid}" || true
+  [[ "${stopping}" == true ]] && exit 0
+  exec sleep infinity
+fi
+
+# The serve configuration persists in the node's state, so what an earlier mode
+# set up is cleared first, or switching the option would leave both.
+serve() {
+  tailscale --socket="${SOCKET}" serve reset \
+    && if bashio::config.true 'tailscale_https'; then
+      # TLS on 443, with a certificate for the node's name. This needs HTTPS
+      # certificates enabled for the tailnet.
+      tailscale --socket="${SOCKET}" serve --bg --https=443 http://127.0.0.1:8081
+    else
+      tailscale --socket="${SOCKET}" serve --bg --tcp=8081 tcp://127.0.0.1:8081
+    fi
+}
+if ! serve; then
+  # A node that is on the tailnet and serves nothing is worse than none.
+  bashio::log.error "Serving the cache on the tailnet failed: is HTTPS enabled for the tailnet?"
+  kill -TERM "${pid}" 2> /dev/null || true
+  wait "${pid}" || true
+  [[ "${stopping}" == true ]] && exit 0
+  exec sleep infinity
+fi
+bashio::log.info "The cache is on the tailnet as $(bashio::config 'tailscale_hostname'), on UDP port ${PORT}"
+
+status=0
+wait "${pid}" || status=$?
+while kill -0 "${pid}" 2> /dev/null; do
+  wait "${pid}" || status=$?
+done
+# Being asked to stop is not a failure.
+[[ "${status}" -eq 143 ]] && exit 0
+exit "${status}"

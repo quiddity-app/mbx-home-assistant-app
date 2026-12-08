@@ -1,0 +1,109 @@
+name: Publish
+
+# Publishes one app's image for each architecture it supports, as one multi-arch
+# image under the app's version, which is what Home Assistant pulls (see `image`
+# in the app's config.yaml). Called by build.yml, once an app's tests have passed
+# on main. A tag is never reused: a version that is already published is built
+# but left alone, so a change to an image needs a new version.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: The app's directory, which holds its config.yaml and Dockerfile
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      architectures: ${{ steps.config.outputs.architectures }}
+      image_name: ${{ steps.config.outputs.image_name }}
+      registry_prefix: ${{ steps.config.outputs.registry_prefix }}
+      version: ${{ steps.config.outputs.version }}
+      title: ${{ steps.config.outputs.title }}
+      description: ${{ steps.config.outputs.description }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - id: config
+      env:
+        APP: ${{ inputs.app }}
+      run: |
+        image=$(yq '.image' "${APP}/config.yaml")
+        {
+          echo "architectures=$(yq -o=json -I=0 '.arch' "${APP}/config.yaml")"
+          echo "image_name=${image##*/}"
+          echo "registry_prefix=${image%/*}"
+          echo "version=$(yq '.version' "${APP}/config.yaml")"
+          echo "title=$(yq '.name' "${APP}/config.yaml")"
+          echo "description=$(yq '.description' "${APP}/config.yaml")"
+        } >> "$GITHUB_OUTPUT"
+    - id: matrix
+      uses: home-assistant/builder/actions/prepare-multi-arch-matrix@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+      with:
+        architectures: ${{ steps.config.outputs.architectures }}
+        image-name: ${{ steps.config.outputs.image_name }}
+        registry-prefix: ${{ steps.config.outputs.registry_prefix }}
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      # To sign what is published, keylessly.
+      id-token: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: home-assistant/builder/actions/build-image@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+      with:
+        arch: ${{ matrix.arch }}
+        image: ${{ matrix.image }}
+        context: ${{ inputs.app }}
+        version: ${{ needs.prepare.outputs.version }}
+        image-tags: |
+          ${{ needs.prepare.outputs.version }}
+          latest
+        skip-existing: ${{ needs.prepare.outputs.version }}
+        labels: |
+          io.hass.type=app
+          io.hass.name=${{ needs.prepare.outputs.title }}
+          io.hass.description=${{ needs.prepare.outputs.description }}
+          io.hass.url=https://github.com/${{ github.repository }}
+        push: true
+        container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+
+  manifest:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+      id-token: write
+    steps:
+    - uses: home-assistant/builder/actions/publish-multi-arch-manifest@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+      with:
+        architectures: ${{ needs.prepare.outputs.architectures }}
+        image-name: ${{ needs.prepare.outputs.image_name }}
+        registry-prefix: ${{ needs.prepare.outputs.registry_prefix }}
+        image-tags: |
+          ${{ needs.prepare.outputs.version }}
+          latest
+        skip-existing: ${{ needs.prepare.outputs.version }}
+        container-registry-password: ${{ secrets.GITHUB_TOKEN }}

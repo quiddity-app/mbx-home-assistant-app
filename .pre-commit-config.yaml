@@ -64,5 +64,5 @@ repos:
   - id: shellcheck
     # The app's scripts run under bashio and have no extension, so pre-commit
     # doesn't know they are shell.
-    files: ^(mbx-cache/rootfs/(etc/(cont-init\.d/|services\.d/[^/]+/(run|finish))|usr/local/lib/)|scripts/)
+    files: ^((mbx-cache|maven-cache)/rootfs/(etc/(cont-init\.d/|services\.d/[^/]+/(run|finish))|usr/local/lib/)|scripts/)
     types: [file]
