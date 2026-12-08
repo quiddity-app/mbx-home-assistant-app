@@ -1,0 +1,34 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# The page behind the app's Home Assistant panel (ingress). BusyBox's httpd runs
+# one CGI script, which asks the cache and its neighbours how they are and
+# renders the answer. The options it needs are written here, once, as JSON with
+# no secrets in it, since a CGI has no bashio and the Supervisor's token isn't
+# its business.
+
+readonly DIR=/run/mbx-status
+mkdir -p "${DIR}"
+
+jq --null-input --compact-output \
+  --argjson max_size_gib "$(bashio::config 'max_size_gib')" \
+  --argjson retention_days "$(bashio::config 'retention_days')" \
+  --argjson external_database "$(bashio::config.has_value 'database_url' && echo true || echo false)" \
+  --argjson tailscale "$(bashio::config.has_value 'tailscale_auth_key' && echo true || echo false)" \
+  --arg tailscale_hostname "$(bashio::config 'tailscale_hostname')" \
+  --argjson tailscale_https "$(bashio::config.true 'tailscale_https' && echo true || echo false)" \
+  --argjson anonymous "$(bashio::config.true 'allow_anonymous' && echo true || echo false)" \
+  --argjson tokens "$(bashio::config 'tokens' | jq --slurp 'map(if type == "array" then .[] else . end) | length' 2> /dev/null || echo 0)" \
+  --argjson anonymous_read "$(bashio::config 'anonymous_read_namespaces' | jq --slurp --raw-input --compact-output 'split("\n") | map(select(. != ""))')" \
+  --arg version "$(bashio::addon.version 2> /dev/null || echo unknown)" \
+  '{max_size_gib: $max_size_gib, retention_days: $retention_days,
+    external_database: $external_database, tailscale: $tailscale,
+    tailscale_hostname: $tailscale_hostname, tailscale_https: $tailscale_https,
+    allow_anonymous: $anonymous, anonymous_read_namespaces: $anonymous_read,
+    tokens: $tokens, version: $version}' \
+  > "${DIR}/config.json"
+
+# The Supervisor's ingress proxy is the only visitor that should get in (the
+# port isn't published, but other apps share its network); the loopback address
+# is for the app's own checks.
+bashio::log.info "Serving the status page on port 8099"
+exec httpd -f -p 8099 -h /usr/local/share/mbx-status/www -c /usr/local/share/mbx-status/httpd.conf

@@ -72,6 +72,21 @@ minutes are left alone, so a burst of uploads can take the cache over it until
 the next pass, and the disk needs room for that. Taking a blob away costs the client a rebuild and
 nothing worse. The size counts blobs only: the database is small beside them.
 
+## Status
+
+The app has a panel in Home Assistant's sidebar (it can be switched off in the
+app's settings, under **Show in sidebar**). It shows whether the cache and its
+database are answering (an external database is not checked), the blobs' size against **Maximum size**, how many task
+results were found or missed, blobs served and uploaded since the app started,
+and the state of the Tailscale node. Only Home Assistant's ingress can reach it.
+Add `?format=json` to the panel's address for the same facts as JSON.
+
+For graphs and automations, the cache publishes Prometheus metrics at
+`http://<host>:8080/metrics` (the counts are `mbx_cache_action_hits_total` and
+friends), which Prometheus, or Home Assistant's `rest` sensor, can read. They
+need no token. The app's watchdog uses `/v1/status`, so Home Assistant restarts
+the app if the cache stops answering.
+
 ## Backups
 
 Blobs are in `/data/blobs` and metadata in a PostgreSQL in `/data/postgres`.
