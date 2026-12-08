@@ -5,6 +5,12 @@
 # else. It runs in userspace networking, since an app has no TUN device, which
 # means nothing is routed: the node answers on the tailnet only for what
 # `tailscale serve` hands to the cache.
+#
+# The app is on the host's network, so the node's UDP port is the host's, and
+# is fixed: a peer behind a hard NAT can only connect directly to an address
+# that stays put, and tailscaled asks the router (UPnP, NAT-PMP, PCP) to forward
+# that one. Userspace networking also means no TUN device, so this node never
+# touches `tailscale0` or the state of another Tailscale on the same host.
 
 if ! bashio::config.has_value 'tailscale_auth_key'; then
   bashio::log.info "No Tailscale auth key is set, so the cache is not on a tailnet"
@@ -13,10 +19,12 @@ fi
 
 readonly STATE=/data/tailscale
 readonly SOCKET=/run/tailscale/tailscaled.sock
+PORT=$(bashio::config 'tailscale_port')
+readonly PORT
 mkdir -p "${STATE}" /run/tailscale
 
-tailscaled --tun=userspace-networking --state="${STATE}/tailscaled.state" \
-  --socket="${SOCKET}" --statedir="${STATE}" &
+tailscaled --tun=userspace-networking --port="${PORT}" \
+  --state="${STATE}/tailscaled.state" --socket="${SOCKET}" --statedir="${STATE}" &
 pid=$!
 # A stop sends SIGTERM here, which is a clean stop for the daemon as well.
 stopping=false
@@ -41,6 +49,30 @@ if ! tailscale "${up[@]}"; then
   exec sleep infinity
 fi
 
+# Serve hands the tailnet's traffic to loopback port 8080, which on the host's
+# network is the host's: if the cache hasn't started, something else may hold
+# that port. A node resumes the serve configuration it had, so that is cleared
+# first, and nothing is served until the cache itself answers. The cache can be
+# slow (it waits for its database), so this waits for as long as it takes.
+cache_answers() {
+  curl --silent --fail --max-time 2 --output /dev/null \
+    --header "Mbx-Cache-Protocol: 1" http://127.0.0.1:8080/v1/status
+}
+if ! tailscale --socket="${SOCKET}" serve reset; then
+  bashio::log.error "Clearing what the node serves failed, so it is not on the tailnet"
+  kill -TERM "${pid}" 2> /dev/null || true
+  wait "${pid}" || true
+  [[ "${stopping}" == true ]] && exit 0
+  exec sleep infinity
+fi
+until cache_answers; do
+  if ! kill -0 "${pid}" 2> /dev/null; then
+    [[ "${stopping}" == true ]] && exit 0
+    exit 1
+  fi
+  sleep 1
+done
+
 # The serve configuration persists in the node's state, so what an earlier mode
 # set up is cleared first, or switching the option would leave both.
 serve() {
@@ -61,7 +93,7 @@ if ! serve; then
   [[ "${stopping}" == true ]] && exit 0
   exec sleep infinity
 fi
-bashio::log.info "The cache is on the tailnet as $(bashio::config 'tailscale_hostname')"
+bashio::log.info "The cache is on the tailnet as $(bashio::config 'tailscale_hostname'), on UDP port ${PORT}"
 
 status=0
 wait "${pid}" || status=$?

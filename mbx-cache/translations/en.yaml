@@ -26,6 +26,10 @@ configuration:
     name: Keep blobs for (days)
     description: >-
       Blobs written longer ago than this are removed. 0 keeps them until the size limit needs the space.
+  listen_on_network:
+    name: Listen on the network
+    description: >-
+      Let other machines connect to the cache on port 8080 of the host. Off, it listens on the host's loopback only, which is all the Tailscale node needs: turn it on only for clients that reach the host directly. Port 8080 must be free on the host either way.
   tailscale_auth_key:
     name: Tailscale auth key
     description: >-
@@ -33,6 +37,10 @@ configuration:
   tailscale_hostname:
     name: Tailscale hostname
     description: The node's name on the tailnet.
+  tailscale_port:
+    name: Tailscale UDP port
+    description: >-
+      The UDP port the Tailscale node listens on, which the router is asked to forward (UPnP, NAT-PMP or PCP), and which you can forward by hand if it won't. It is on the host, so it must be free there: the default is not 41641, which Tailscale's own app uses.
   tailscale_https:
     name: Serve HTTPS on the tailnet
     description: >-

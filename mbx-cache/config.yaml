@@ -1,5 +1,5 @@
 name: Mr Boxington cache
-version: "0.1.0"
+version: "0.2.0"
 slug: mbx_cache
 description: A self-hosted build cache for mbx and mise, with its own database
 url: https://github.com/quiddity-app/mbx-home-assistant-app
@@ -15,19 +15,25 @@ init: false
 # Stopping gives PostgreSQL time to shut down cleanly.
 timeout: 30
 
+# The app is on the host's network, so that the Tailscale node can find the
+# router's UPnP, NAT-PMP or PCP service and ask it for a port: that is what lets
+# a peer behind a hard NAT (a GitHub Actions runner, say) reach the node
+# directly, instead of through a relay. In a bridge network those requests never
+# reach the router. The cost is that every port the app listens on is the host's:
+# the cache on 8080, and the Tailscale node's UDP port below.
+host_network: true
+
 # The status page is in Home Assistant's sidebar, through ingress, so it needs
-# no published port of its own.
+# no port of its own that anyone chose: with 0 the Supervisor picks one that is
+# free on the host, which on the host's network matters.
 ingress: true
-ingress_port: 8099
+ingress_port: 0
 panel_icon: mdi:package-variant-closed
 panel_title: Mr Boxington cache
 
-# Clients talk to the cache directly, so the port is published.
-ports:
-  8080/tcp: 8080
-ports_description:
-  8080/tcp: The cache's API, which mbx and mise connect to
-watchdog: http://[HOST]:[PORT:8080]/v1/status
+# There is no `watchdog`: the cache listens only on loopback unless
+# `listen_on_network` is set, and the Supervisor's check comes from outside it.
+# The `liveness` service does the same job from inside the app.
 
 # It is a cache: what it holds can be rebuilt, and is large, so backups hold the
 # app's options and nothing else: not the blobs, nor the database that indexes
@@ -43,12 +49,14 @@ options:
   tokens: []
   allow_anonymous: false
   anonymous_read_namespaces: []
+  listen_on_network: false
   database_url: ""
   max_size_gib: 20
   retention_days: 30
   tailscale_auth_key: ""
   tailscale_hostname: mbx-cache
   tailscale_https: true
+  tailscale_port: 41642
   log_level: info
 schema:
   tokens:
@@ -60,10 +68,12 @@ schema:
   allow_anonymous: bool
   anonymous_read_namespaces:
   - str
+  listen_on_network: bool
   database_url: password?
   max_size_gib: int(0,)
   retention_days: int(0,)
   tailscale_auth_key: password?
   tailscale_hostname: match(^[a-zA-Z0-9-]+$)
   tailscale_https: bool
+  tailscale_port: port
   log_level: list(error|warn|info|debug|trace)

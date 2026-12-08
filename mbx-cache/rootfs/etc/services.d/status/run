@@ -14,6 +14,7 @@ jq --null-input --compact-output \
   --argjson retention_days "$(bashio::config 'retention_days')" \
   --argjson external_database "$(bashio::config.has_value 'database_url' && echo true || echo false)" \
   --argjson tailscale "$(bashio::config.has_value 'tailscale_auth_key' && echo true || echo false)" \
+  --argjson tailscale_port "$(bashio::config 'tailscale_port')" \
   --arg tailscale_hostname "$(bashio::config 'tailscale_hostname')" \
   --argjson tailscale_https "$(bashio::config.true 'tailscale_https' && echo true || echo false)" \
   --argjson anonymous "$(bashio::config.true 'allow_anonymous' && echo true || echo false)" \
@@ -22,13 +23,19 @@ jq --null-input --compact-output \
   --arg version "$(bashio::addon.version 2> /dev/null || echo unknown)" \
   '{max_size_gib: $max_size_gib, retention_days: $retention_days,
     external_database: $external_database, tailscale: $tailscale,
-    tailscale_hostname: $tailscale_hostname, tailscale_https: $tailscale_https,
+    tailscale_hostname: $tailscale_hostname, tailscale_port: $tailscale_port, tailscale_https: $tailscale_https,
     allow_anonymous: $anonymous, anonymous_read_namespaces: $anonymous_read,
     tokens: $tokens, version: $version}' \
   > "${DIR}/config.json"
 
-# The Supervisor's ingress proxy is the only visitor that should get in (the
-# port isn't published, but other apps share its network); the loopback address
-# is for the app's own checks.
-bashio::log.info "Serving the status page on port 8099"
-exec httpd -f -p 8099 -h /usr/local/share/mbx-status/www -c /usr/local/share/mbx-status/httpd.conf
+# The Supervisor picks the port (`ingress_port: 0`), because on the host's
+# network a fixed one could be taken. The Supervisor's ingress proxy is the only
+# visitor that should get in, which httpd.conf enforces by address, since the
+# port is now open on the host; the loopback address is for the app's own checks.
+PORT=$(bashio::addon.ingress_port)
+if ! [[ "${PORT}" =~ ^[0-9]+$ && "${PORT}" -gt 0 ]]; then
+  bashio::log.error "The Supervisor gave no ingress port, so there is no status page"
+  exit 1
+fi
+bashio::log.info "Serving the status page on port ${PORT}"
+exec httpd -f -p "${PORT}" -h /usr/local/share/mbx-status/www -c /usr/local/share/mbx-status/httpd.conf
