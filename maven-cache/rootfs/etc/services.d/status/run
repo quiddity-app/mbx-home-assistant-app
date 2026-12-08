@@ -1,0 +1,32 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# The page behind the app's Home Assistant panel (ingress). BusyBox's httpd runs
+# one CGI script, which asks nginx and Tailscale how they are and renders the
+# answer. The options it needs are written here, once, as JSON with no secrets in
+# it, since a CGI has no bashio and the Supervisor's token isn't its business.
+
+readonly DIR=/run/maven-status
+mkdir -p "${DIR}"
+
+jq --null-input --compact-output \
+  --argjson max_size_gib "$(bashio::config 'max_size_gib')" \
+  --argjson retention_days "$(bashio::config 'retention_days')" \
+  --argjson metadata_ttl_minutes "$(bashio::config 'metadata_ttl_minutes')" \
+  --argjson listen_on_network "$(bashio::config.true 'listen_on_network' && echo true || echo false)" \
+  --argjson tailscale "$(bashio::config.has_value 'tailscale_auth_key' && echo true || echo false)" \
+  --argjson tailscale_port "$(bashio::config 'tailscale_port')" \
+  --arg tailscale_hostname "$(bashio::config 'tailscale_hostname')" \
+  --argjson tailscale_https "$(bashio::config.true 'tailscale_https' && echo true || echo false)" \
+  --arg version "$(bashio::addon.version 2> /dev/null || echo unknown)" \
+  '{max_size_gib: $max_size_gib, retention_days: $retention_days,
+    metadata_ttl_minutes: $metadata_ttl_minutes, listen_on_network: $listen_on_network,
+    tailscale: $tailscale, tailscale_hostname: $tailscale_hostname,
+    tailscale_port: $tailscale_port, tailscale_https: $tailscale_https, version: $version}' \
+  > "${DIR}/config.json"
+
+# On the host's network the Supervisor chooses the port, and tells the app which.
+port=$(bashio::addon.ingress_port)
+# The Supervisor's ingress proxy is the only visitor that should get in; the
+# loopback address is for the app's own checks.
+bashio::log.info "Serving the status page on port ${port}"
+exec httpd -f -p "${port}" -h /usr/local/share/maven-status/www -c /usr/local/share/maven-status/httpd.conf

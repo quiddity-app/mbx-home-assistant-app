@@ -1,0 +1,73 @@
+name: Maven cache
+version: "0.1.0"
+slug: maven_cache
+description: A caching proxy for Maven repositories, for builds that run elsewhere
+url: https://github.com/quiddity-app/mbx-home-assistant-app
+image: ghcr.io/quiddity-app/maven-cache-home-assistant-app
+arch:
+- aarch64
+- amd64
+stage: experimental
+startup: application
+boot: auto
+# Home Assistant's base image has its own init, in the form of the s6 overlay.
+init: false
+timeout: 30
+
+# The app is on the host's network, so that the Tailscale node can find the
+# router's UPnP, NAT-PMP or PCP service and ask it for a port, which is what lets
+# a peer behind a hard NAT (a GitHub Actions runner, say) reach the node directly
+# and not through a relay. Every port the app listens on is therefore the host's:
+# the cache on 8081 (the Mr Boxington cache has 8080), and the Tailscale node's
+# UDP port below (41643, since the Mr Boxington cache has 41642 and Tailscale's
+# own app 41641).
+host_network: true
+
+# The status page is in Home Assistant's sidebar, through ingress. With 0 the
+# Supervisor picks a port that is free on the host.
+ingress: true
+ingress_port: 0
+panel_icon: mdi:package-down
+panel_title: Maven cache
+
+# There is no `watchdog`: the cache listens only on loopback unless
+# `listen_on_network` is set, and the Supervisor's check comes from outside it.
+# If nginx stops, the app stops, which Home Assistant shows.
+
+# It is a cache: what it holds can be fetched again, and is large, so backups
+# hold the app's options and nothing else. After a restore the cache starts empty.
+backup: hot
+backup_exclude:
+- cache/*
+- tailscale/*
+
+options:
+  repositories:
+  - name: central
+    url: https://repo.maven.apache.org/maven2
+  - name: gradle-plugins
+    url: https://plugins.gradle.org/m2
+  - name: google
+    url: https://dl.google.com/dl/android/maven2
+  listen_on_network: false
+  max_size_gib: 20
+  retention_days: 30
+  metadata_ttl_minutes: 10
+  log_requests: false
+  tailscale_auth_key: ""
+  tailscale_hostname: maven-cache
+  tailscale_https: true
+  tailscale_port: 41643
+schema:
+  repositories:
+  - name: match(^[a-z0-9][a-z0-9-]*$)
+    url: url
+  listen_on_network: bool
+  max_size_gib: int(1,)
+  retention_days: int(1,)
+  metadata_ttl_minutes: int(1,)
+  log_requests: bool
+  tailscale_auth_key: password?
+  tailscale_hostname: match(^[a-zA-Z0-9-]+$)
+  tailscale_https: bool
+  tailscale_port: port

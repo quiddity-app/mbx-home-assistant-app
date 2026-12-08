@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# The app's status page, as a CGI for BusyBox's httpd. `?format=json` gives the
+# same facts as JSON. Everything is gathered from things the app already has:
+# nginx's health check, the cache directory, and Tailscale. Links are relative,
+# since ingress serves this under a path of its own.
+set -u
+readonly CONFIG=/run/maven-status/config.json
+readonly REPOSITORIES=/run/maven-status/repositories.json
+readonly CACHE=/data/cache
+readonly USAGE=/run/maven-status/usage
+
+# Walking a large cache isn't something to do on every refresh, so the answer is
+# kept for a minute: "count bytes".
+usage() {
+  local age
+  age=$(($(date +%s) - $(stat -c %Y "${USAGE}" 2> /dev/null || echo 0)))
+  if [[ ! -s "${USAGE}" || "${age}" -gt 60 ]]; then
+    local tmp="${USAGE}.$$"
+    if [[ -d "${CACHE}" ]]; then
+      find "${CACHE}" -type f -printf '%s\n' \
+        | awk '{ n++; b += $1 } END { printf "%d %.0f\n", n, b }' > "${tmp}" 2> /dev/null
+    else
+      echo "0 0" > "${tmp}"
+    fi
+    mv -f "${tmp}" "${USAGE}" 2> /dev/null || true
+  fi
+  cat "${USAGE}" 2> /dev/null || echo "0 0"
+}
+
+config=$(cat "${CONFIG}" 2> /dev/null || echo '{}')
+repositories=$(cat "${REPOSITORIES}" 2> /dev/null || echo '[]')
+
+health=false
+if curl --silent --fail --max-time 3 http://127.0.0.1:8081/_health > /dev/null 2>&1; then
+  health=true
+fi
+
+read -r files bytes <<< "$(usage)"
+
+tailscale=null
+if [[ $(jq -r '.tailscale // false' <<< "${config}") == true ]]; then
+  tailscale=$(tailscale --socket /run/tailscale/tailscaled.sock status --json 2> /dev/null \
+    | jq --compact-output '{state: .BackendState, name: (.Self.DNSName // "" | rtrimstr(".")),
+        online: (.Self.Online // false), health: (.Health // [])}' 2> /dev/null) \
+    || tailscale='{"state":"Unreachable","name":"","online":false,"health":[]}'
+  [[ -n "${tailscale}" ]] || tailscale='{"state":"Unreachable","name":"","online":false,"health":[]}'
+fi
+
+json=$(jq --null-input --compact-output \
+  --argjson config "${config}" --argjson repositories "${repositories}" \
+  --argjson healthy "${health}" --argjson tailscale "${tailscale}" \
+  --argjson files "${files:-0}" --argjson bytes "${bytes:-0}" \
+  '{healthy: $healthy, version: $config.version, repositories: $repositories,
+    storage: {files: $files, bytes: $bytes,
+      limit_bytes: (($config.max_size_gib // 0) * 1073741824),
+      retention_days: ($config.retention_days // 0),
+      metadata_ttl_minutes: ($config.metadata_ttl_minutes // 0)},
+    listen_on_network: ($config.listen_on_network // false),
+    tailscale: $tailscale}')
+
+if [[ "${QUERY_STRING:-}" == *format=json* ]]; then
+  printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "${json}"
+  exit 0
+fi
+
+# jq does the formatting, so nothing in the facts reaches the page unescaped.
+printf 'Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
+jq --raw-output '
+  def esc: tostring | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;") | gsub("\""; "&quot;");
+  def size: if . >= 1073741824 then "\((. / 1073741824 * 100 | round) / 100) GiB"
+    elif . >= 1048576 then "\((. / 1048576 * 10 | round) / 10) MiB"
+    elif . >= 1024 then "\((. / 1024 | round)) KiB" else "\(.) B" end;
+  def pill(ok; text): "<span class=\"pill \(if ok then "ok" else "bad" end)\">\(text | esc)</span>";
+  def row(k; v): "<tr><th>\(k | esc)</th><td>\(v)</td></tr>";
+  . as $s |
+  ($s.storage.limit_bytes) as $limit |
+  ($s.storage.bytes) as $used |
+  (if $limit > 0 then ([($used / $limit * 100), 100] | min | round) else null end) as $pct |
+  "<!doctype html><html lang=\"en-GB\"><head><meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<meta http-equiv=\"refresh\" content=\"30\"><title>Maven cache</title>
+<style>
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+body { margin: 0; padding: 1rem; max-width: 40rem; }
+h1 { font-size: 1.3rem; margin: 0 0 1rem; } h2 { font-size: 1rem; margin: 1.5rem 0 .4rem; }
+table { border-collapse: collapse; width: 100%; } th { text-align: left; font-weight: normal; opacity: .7; width: 35%; }
+th, td { padding: .3rem 0; border-bottom: 1px solid rgba(128,128,128,.25); word-break: break-all; }
+.pill { padding: .1rem .6rem; border-radius: 1rem; color: #fff; font-size: .85rem; }
+.ok { background: #2e7d32; } .bad { background: #c62828; }
+.bar { height: .6rem; background: rgba(128,128,128,.25); border-radius: .3rem; overflow: hidden; margin-top: .3rem; }
+.bar > div { height: 100%; background: #1976d2; } .bar.full > div { background: #c62828; }
+small { opacity: .7; }
+</style></head><body>
+<h1>Maven cache \(pill($s.healthy; if $s.healthy then "healthy" else "not answering" end))</h1>
+<table>" +
+  row("Version"; $s.version | esc) +
+  row("Listening"; if $s.listen_on_network then "on the network, port 8081" else "on loopback only <small>(the tailnet reaches it)</small>" end) +
+  "</table>
+<h2>Repositories</h2><table>" +
+  ($s.repositories | map(row("/\(.name)/"; .url | esc)) | join("")) +
+  (if ($s.repositories | length) > 0 then row("/all/"; "<small>each of the above, in order</small>") else "" end) +
+  "</table>
+<h2>Storage</h2><table>" +
+  row("Files"; "\($s.storage.files)") +
+  row("Used"; "\($used | size)\(if $limit > 0 then " of \($limit | size) <div class=\"bar\(if $pct >= 95 then " full" else "" end)\"><div style=\"width:\($pct)%\"></div></div>" else " <small>(no limit)</small>" end)") +
+  row("Unused files kept for"; "\($s.storage.retention_days) days") +
+  row("Version lists kept for"; "\($s.storage.metadata_ttl_minutes) minutes") +
+  "</table>
+<h2>Tailscale</h2><table>" +
+  (if $s.tailscale == null then row("State"; "<small>not configured</small>")
+  else row("State"; pill($s.tailscale.state == "Running" and $s.tailscale.online; $s.tailscale.state))
+    + (if $s.tailscale.name != "" then row("Name"; $s.tailscale.name | esc) else "" end)
+    + (if ($s.tailscale.health | length) > 0 then row("Warnings"; $s.tailscale.health | map(esc) | join("<br>")) else "" end)
+  end) +
+  "</table>
+<p><small>Refreshes every 30 seconds. <a href=\"?format=json\">JSON</a></small></p>
+</body></html>"
+' <<< "${json}"

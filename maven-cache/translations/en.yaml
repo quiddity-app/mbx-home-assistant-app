@@ -1,0 +1,40 @@
+configuration:
+  repositories:
+    name: Repositories
+    description: >-
+      The repositories to cache. Each is a short name and the address of the upstream, and appears on the cache as `/<name>/`. `/all/` asks each in turn, in this order, and answers with the first that has the file, so builds need only that one address. A name is not `all`. With `central`, a client asks for `https://<host>/central/` and gets Maven Central's files. Names are lower-case letters, digits and hyphens. They are read-only and anonymous: there are no credentials for a private upstream.
+  listen_on_network:
+    name: Listen on the network
+    description: >-
+      Off, the cache listens on loopback only, which is all the tailnet needs. On, it listens on port 8081 of the host, for clients on your own network, with no authentication at all. The app is on the host's network, so the port must be free.
+  max_size_gib:
+    name: Maximum size (GiB)
+    description: >-
+      The most disk the cache may use. When it is reached, the files used least recently are removed. It is a soft limit: nginx trims it a little after it is passed.
+  retention_days:
+    name: Keep unused files for (days)
+    description: >-
+      A file nobody has asked for in this long is removed. A release's files never change, so they are reused until then, and not checked again with the upstream.
+  metadata_ttl_minutes:
+    name: Version lists and snapshots, reused for (minutes)
+    description: >-
+      Files that do change, the lists of a library's versions (`maven-metadata.xml`) and anything in a snapshot, are reused for this long, and then fetched again. Shorter finds new releases sooner, longer asks the upstream less.
+  log_requests:
+    name: Log every request
+    description: >-
+      Writes a line for each request to the app's log, with whether the cache had the file (`HIT`), fetched it (`MISS`) or answered from an old copy because the upstream failed (`STALE`).
+  tailscale_auth_key:
+    name: Tailscale auth key
+    description: >-
+      Puts the cache on your tailnet, as its own node. Make a key in the Tailscale admin console (a reusable, tagged one is best), and leave this empty to stay off the tailnet. The node keeps its identity in the app's data once it has joined.
+  tailscale_hostname:
+    name: Tailscale hostname
+    description: The node's name on the tailnet.
+  tailscale_https:
+    name: Serve HTTPS on the tailnet
+    description: >-
+      Serve the cache with TLS on port 443 of the node, using the tailnet's certificate. Needs HTTPS certificates enabled for the tailnet. Maven refuses plain HTTP for a repository, so leave it on. Without it, the cache is on port 8081 over plain TCP (still encrypted by Tailscale between nodes).
+  tailscale_port:
+    name: Tailscale UDP port
+    description: >-
+      The port the node listens on, which the router is asked to forward so that peers behind a NAT can connect directly. It must be free on the host. The Mr Boxington cache uses 41642 and Tailscale's own app 41641.

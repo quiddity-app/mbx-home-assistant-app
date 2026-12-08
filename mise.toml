@@ -7,19 +7,19 @@ hadolint = "2.16.1"
 pinact = "5.0.2"
 
 [tasks.build]
-description = "Build the app's image for this machine. The first build compiles the cache, so it takes a while."
-run = "docker build --tag mbx-cache-app:dev mbx-cache"
+description = "Build the apps' images for this machine. The first build of the Mr Boxington cache compiles it, so it takes a while."
+run = ["docker build --tag mbx-cache-app:dev mbx-cache", "docker build --tag maven-cache-app:dev maven-cache"]
 
 [tasks.test]
-description = "Check the version has a changelog entry, then run the image against a stand-in for the Supervisor: access, uploads, restarts and stopping"
+description = "Check each version has a changelog entry, then run the images against a stand-in for the Supervisor: access, uploads, restarts and stopping"
 depends = ["build"]
-run = ["scripts/check-version.sh", "scripts/smoke-test.sh mbx-cache-app:dev"]
+run = ["scripts/check-version.sh", "scripts/smoke-test.sh mbx-cache-app:dev", "scripts/smoke-test-maven.sh maven-cache-app:dev"]
 
 [tasks.lint]
 description = "Lint the Dockerfile and the scripts"
 run = [
-  "hadolint mbx-cache/Dockerfile",
-  "shellcheck scripts/*.sh mbx-cache/rootfs/etc/cont-init.d/* mbx-cache/rootfs/etc/services.d/*/run mbx-cache/rootfs/etc/services.d/*/finish mbx-cache/rootfs/usr/local/lib/*",
+  "hadolint mbx-cache/Dockerfile maven-cache/Dockerfile",
+  "shellcheck scripts/*.sh mbx-cache/rootfs/etc/cont-init.d/* mbx-cache/rootfs/etc/services.d/*/run mbx-cache/rootfs/etc/services.d/*/finish mbx-cache/rootfs/usr/local/lib/* maven-cache/rootfs/etc/services.d/*/run maven-cache/rootfs/etc/services.d/*/finish",
 ]
 
 [tasks.actions]

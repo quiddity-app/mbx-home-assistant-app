@@ -1,0 +1,251 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# Writes nginx's configuration from the app's options, and runs nginx. Each
+# repository is a path on the cache (`/central/...`) that is proxied to its
+# upstream and cached on disk. nginx itself bounds the cache: `max_size` evicts
+# the least recently used files, and `inactive` drops what nobody has asked for in
+# a while, so nothing here needs to prune it.
+
+readonly DIR=/run/nginx
+readonly CONF="${DIR}/nginx.conf"
+readonly CACHE=/data/cache
+readonly PORT=8081
+
+mkdir -p "${DIR}" "${CACHE}"
+chown nginx:nginx "${CACHE}"
+
+if bashio::config.true 'listen_on_network'; then
+  listen="0.0.0.0:${PORT}"
+else
+  listen="127.0.0.1:${PORT}"
+fi
+max_size=$(bashio::config 'max_size_gib')
+days=$(bashio::config 'retention_days')
+metadata=$(bashio::config 'metadata_ttl_minutes')
+
+# nginx resolves an upstream when it is asked, not at start, so that the cache
+# starts without the network and a moved upstream is followed. That needs a
+# resolver of its own, which is the one this container has.
+resolvers=$(awk '$1 == "nameserver" { sub(/%.*/, "", $2); print ($2 ~ /:/ ? "[" $2 "]" : $2) }' /etc/resolv.conf | head -n 3 | tr '\n' ' ')
+[[ -n "${resolvers// /}" ]] || resolvers="1.1.1.1 "
+
+if bashio::config.true 'log_requests'; then
+  access_log="access_log /dev/stdout main;"
+else
+  access_log="access_log off;"
+fi
+
+# What every proxied location has in common. The upstream's own caching headers
+# are ignored, since they are written for browsers: what counts here is how long
+# the app decides an answer may be reused.
+cat > "${DIR}/proxy.conf" << CONF
+proxy_http_version 1.1;
+proxy_set_header Connection "";
+proxy_set_header Authorization "";
+proxy_set_header Cookie "";
+proxy_ssl_server_name on;
+proxy_ssl_verify on;
+proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+proxy_connect_timeout 10s;
+proxy_read_timeout 120s;
+proxy_redirect off;
+proxy_ignore_headers Cache-Control Expires Set-Cookie X-Accel-Expires;
+proxy_hide_header Set-Cookie;
+proxy_cache maven;
+# One fetch upstream for a burst of builds asking for the same file.
+proxy_cache_lock on;
+proxy_cache_lock_timeout 60s;
+# An upstream that is down or slow is answered from what is held, however old,
+# so that a build doesn't fail for an outage that doesn't concern it.
+proxy_cache_use_stale error timeout invalid_header updating http_500 http_502 http_503 http_504;
+proxy_cache_background_update on;
+proxy_cache_revalidate on;
+# A repository is read, never written, through this.
+limit_except GET HEAD { deny all; }
+add_header X-Cache-Status \$upstream_cache_status always;
+CONF
+
+cat > "${CONF}" << CONF
+user nginx;
+worker_processes auto;
+pid ${DIR}/nginx.pid;
+error_log /dev/stderr warn;
+daemon off;
+
+events {
+  worker_connections 1024;
+}
+
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+  client_body_temp_path ${DIR}/client_body;
+  proxy_temp_path ${DIR}/proxy;
+  fastcgi_temp_path ${DIR}/fastcgi;
+  uwsgi_temp_path ${DIR}/uwsgi;
+  scgi_temp_path ${DIR}/scgi;
+  log_format main '\$remote_addr "\$request" \$status \$body_bytes_sent \$upstream_cache_status';
+  ${access_log}
+  server_tokens off;
+  sendfile on;
+  resolver ${resolvers}valid=300s ipv6=off;
+
+  # Blobs are named by their path, so levels keep a directory from growing
+  # huge. The keys zone holds what is cached, in memory (a megabyte is about
+  # eight thousand files). Files being written go straight to their place.
+  proxy_cache_path ${CACHE} levels=1:2 keys_zone=maven:64m max_size=${max_size}g inactive=${days}d use_temp_path=off;
+
+  server {
+    listen ${listen};
+
+    location = /_health {
+      access_log off;
+      default_type text/plain;
+      return 200 "ok\n";
+    }
+CONF
+
+# The group is served at /all/, so no repository can have that name.
+readonly GROUP=all
+declare -A seen=()
+names=()
+upstreams=()
+paths=()
+repositories=$(bashio::config 'repositories' | jq --slurp --compact-output 'map(if type == "array" then .[] else . end)' 2> /dev/null || echo '[]')
+while IFS=$'\t' read -r name url; do
+  [[ -n "${name}" ]] || continue
+  if [[ "${name}" == "${GROUP}" ]]; then
+    bashio::log.warning "'${GROUP}' is the name of the group of all the repositories; the repository of that name is ignored"
+    continue
+  fi
+  if [[ -n "${seen[${name}]:-}" ]]; then
+    bashio::log.warning "The repository '${name}' is listed twice; the second is ignored"
+    continue
+  fi
+  case "${url}" in
+    http://* | https://*) ;;
+    *)
+      bashio::log.warning "The repository '${name}' has no http or https address; it is ignored"
+      continue
+      ;;
+  esac
+  seen[${name}]=1
+  names+=("${name}")
+  scheme=${url%%://*}
+  rest=${url#*://}
+  host=${rest%%/*}
+  path=""
+  [[ "${rest}" == */* ]] && path=/${rest#*/}
+  path=${path%/}
+  upstreams+=("${scheme}://${host}")
+  paths+=("${path}")
+  # Mutable files get the short lifetime: the index of a repository's versions,
+  # and anything in a snapshot. A release's files never change.
+  cat >> "${CONF}" << CONF
+
+    location ~ ^/${name}/(.*(maven-metadata\.xml|-SNAPSHOT/).*)\$ {
+      set \$upstream ${scheme}://${host};
+      rewrite ^/${name}/(.*)\$ ${path}/\$1 break;
+      proxy_pass \$upstream;
+      proxy_set_header Host ${host};
+      proxy_cache_key "${name}:\$uri";
+      proxy_cache_valid 200 206 ${metadata}m;
+      proxy_cache_valid 404 1m;
+      include ${DIR}/proxy.conf;
+    }
+    location /${name}/ {
+      set \$upstream ${scheme}://${host};
+      rewrite ^/${name}/(.*)\$ ${path}/\$1 break;
+      proxy_pass \$upstream;
+      proxy_set_header Host ${host};
+      proxy_cache_key "${name}:\$uri";
+      proxy_cache_valid 200 206 ${days}d;
+      proxy_cache_valid 404 1m;
+      include ${DIR}/proxy.conf;
+    }
+CONF
+done < <(jq --raw-output '.[] | [.name, .url] | @tsv' <<< "${repositories}")
+
+if [[ "${#names[@]}" -eq 0 ]]; then
+  bashio::log.error "No repositories are configured, so there is nothing to cache"
+  exit 1
+fi
+
+# The group: one address for all the repositories, which asks each in turn and
+# answers with the first that has the file, so that a build is configured with
+# one repository and not one for each. Only a 404 moves on to the next: a failure
+# is not an answer about the file, and is left to be one. Each step is cached
+# under its own repository's name, exactly as the repository's own path is, so a
+# 404 from one repository is remembered for that repository and not for the
+# group, and a file fetched either way is held once.
+#
+# The steps are internal locations, /_g/<m or r>/<number>/, with the same split
+# as above between files that change (m) and files that don't (r), and the rest of
+# the path is carried in $group_path.
+cat >> "${CONF}" << CONF
+
+    location ~ ^/${GROUP}/(?<group_path>.*(maven-metadata\.xml|-SNAPSHOT/).*)\$ {
+      rewrite ^ /_g/m/0/\$group_path last;
+    }
+    location ~ ^/${GROUP}/(?<group_path>.*)\$ {
+      rewrite ^ /_g/r/0/\$group_path last;
+    }
+CONF
+for i in "${!names[@]}"; do
+  for kind in m r; do
+    if [[ "${kind}" == m ]]; then
+      valid="${metadata}m"
+    else
+      valid="${days}d"
+    fi
+    if [[ "$((i + 1))" -lt "${#names[@]}" ]]; then
+      next="error_page 404 = /_g/${kind}/$((i + 1))/\$group_path;"
+    else
+      next=""
+    fi
+    cat >> "${CONF}" << CONF
+
+    location /_g/${kind}/${i}/ {
+      internal;
+      set \$upstream ${upstreams[i]};
+      rewrite ^ ${paths[i]}/\$group_path break;
+      proxy_pass \$upstream;
+      proxy_set_header Host ${upstreams[i]#*://};
+      proxy_cache_key "${names[i]}:\$uri";
+      proxy_cache_valid 200 206 ${valid};
+      proxy_cache_valid 404 1m;
+      proxy_intercept_errors on;
+      ${next}
+      include ${DIR}/proxy.conf;
+    }
+CONF
+  done
+done
+
+# A list of what is here, for a person at a browser.
+index=$(printf '%s\n' "${names[@]}" "${GROUP}" | sed 's/.*/&\//')
+cat >> "${CONF}" << CONF
+
+    location = / {
+      default_type text/plain;
+      return 200 "Maven cache. Repositories (all/ asks each in turn):\n${index//$'\n'/\\n}\n";
+    }
+  }
+}
+CONF
+
+# The CGI has no bashio, so the repositories are left for it as JSON.
+mkdir -p /run/maven-status
+printf '%s\n' "${repositories}" > /run/maven-status/repositories.json
+
+if ! nginx -t -c "${CONF}" > /dev/null 2>&1; then
+  bashio::log.error "nginx rejects the configuration it was given:"
+  nginx -t -c "${CONF}" >&2 || true
+  exit 1
+fi
+
+# `nginx -t` made the temporary directories as root; the workers need them.
+chown -R nginx:nginx "${DIR}"
+
+bashio::log.info "Caching ${names[*]} on ${listen}, up to ${max_size} GiB, for ${days} days"
+exec nginx -c "${CONF}"
