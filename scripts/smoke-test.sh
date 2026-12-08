@@ -134,6 +134,27 @@ wait_up serving
   --header "Mbx-Cache-Namespace: other/app") == 403 ]] || fail "an upload to a namespace the token can't write wasn't refused"
 [[ $(code serving "${path}" --request PUT --data "${blob}" --header "If-None-Match: *" "${auth[@]}") == 201 ]] || fail "an upload with the token failed"
 [[ $(code serving "${path}" "${auth[@]}") == 200 ]] || fail "the blob can't be read back"
+
+# The status page answers from inside the app (ingress is what reaches it from
+# outside), and reports what the app has just done.
+# It starts alongside the cache and not after it, so it gets its own wait.
+status=
+for _ in $(seq 1 30); do
+  status=$(docker exec serving curl --silent --fail "http://127.0.0.1:8099/cgi-bin/status?format=json") && break
+  sleep 1
+done
+[[ -n "${status}" ]] || fail "the status page didn't answer"
+jq --exit-status '.healthy == true and .database == "up" and .storage.blobs >= 1' <<< "${status}" > /dev/null \
+  || fail "the status page is wrong: ${status}"
+page=$(docker exec serving curl --silent --fail "http://127.0.0.1:8099/cgi-bin/status") \
+  || fail "the status page's HTML didn't answer"
+grep -q "Mr Boxington cache" <<< "${page}" \
+  || fail "the status page's HTML didn't render"
+# Ingress opens the root, which hands on to the page by a relative address.
+root=$(docker exec serving curl --silent --fail "http://127.0.0.1:8099/") \
+  || fail "the status page's root didn't answer"
+grep -q 'url=cgi-bin/status' <<< "${root}" \
+  || fail "the status page's root doesn't lead to it"
 stop serving
 
 echo "== After a restart: the blob is still there, so the database is durable"

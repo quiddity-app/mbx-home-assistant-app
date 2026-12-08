@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# The app's status page, as a CGI for BusyBox's httpd. `?format=json` gives the
+# same facts as JSON. Everything is gathered from things the app already has:
+# the cache's own /v1/status and /metrics, the blob directory, PostgreSQL and
+# Tailscale. Links are relative, since ingress serves this under a path of its
+# own.
+set -u
+readonly CONFIG=/run/mbx-status/config.json
+readonly BLOBS=/data/blobs/blobs
+readonly USAGE=/run/mbx-status/usage
+readonly CACHE=http://127.0.0.1:8080
+
+now=$(date +%s)
+
+# Walking a large cache isn't something to do on every refresh, so the answer is
+# kept for a minute: "count bytes oldest-write-time".
+usage() {
+  local age
+  age=$(($(date +%s) - $(stat -c %Y "${USAGE}" 2> /dev/null || echo 0)))
+  if [[ ! -s "${USAGE}" || "${age}" -gt 60 ]]; then
+    local tmp="${USAGE}.$$"
+    if [[ -d "${BLOBS}" ]]; then
+      find "${BLOBS}" -type f -printf '%s %T@\n' \
+        | awk 'BEGIN { oldest = 0 }
+          { n++; b += $1; if (oldest == 0 || $2 < oldest) oldest = $2 }
+          END { printf "%d %.0f %.0f\n", n, b, oldest }' > "${tmp}" 2> /dev/null
+    else
+      echo "0 0 0" > "${tmp}"
+    fi
+    mv -f "${tmp}" "${USAGE}" 2> /dev/null || true
+  fi
+  cat "${USAGE}" 2> /dev/null || echo "0 0 0"
+}
+
+config=$(cat "${CONFIG}" 2> /dev/null || echo '{}')
+
+health=false
+if curl --silent --fail --max-time 3 --header 'Mbx-Cache-Protocol: 1' "${CACHE}/v1/status" > /dev/null 2>&1; then
+  health=true
+fi
+
+# OpenMetrics: `name_total value`, with labels for the pool.
+metrics=$(curl --silent --fail --max-time 3 --header 'Mbx-Cache-Protocol: 1' "${CACHE}/metrics" 2> /dev/null || true)
+counter() {
+  awk -v n="mbx_cache_$1_total" '$1 == n { v = $2 } END { printf "%.0f", v }' <<< "${metrics}"
+}
+pool() {
+  awk -v n="mbx_cache_database_pool_connections{state=\"$1\"}" '$1 == n { v = $2 } END { printf "%.0f", v }' <<< "${metrics}"
+}
+pool_max=$(awk '$1 == "mbx_cache_database_pool_max_connections" { v = $2 } END { printf "%.0f", v }' <<< "${metrics}")
+revision=$(awk -F'"' '/^mbx_cache_build_info/ { for (i = 1; i < NF; i++) if ($i ~ /revision=$/) print $(i + 1) }' <<< "${metrics}" | head -n 1)
+
+read -r blob_count blob_bytes oldest <<< "$(usage)"
+
+database=unknown
+if [[ $(jq -r '.external_database // false' <<< "${config}") == true ]]; then
+  database=external
+elif pg_isready --quiet --host /run/postgresql --username mbx_cache --dbname mbx_cache; then
+  database=up
+else
+  database=down
+fi
+
+tailscale=null
+if [[ $(jq -r '.tailscale // false' <<< "${config}") == true ]]; then
+  tailscale=$(tailscale --socket /run/tailscale/tailscaled.sock status --json 2> /dev/null \
+    | jq --compact-output '{state: .BackendState, name: (.Self.DNSName // "" | rtrimstr(".")),
+        online: (.Self.Online // false), health: (.Health // [])}' 2> /dev/null) \
+    || tailscale='{"state":"Unreachable","name":"","online":false,"health":[]}'
+  [[ -n "${tailscale}" ]] || tailscale='{"state":"Unreachable","name":"","online":false,"health":[]}'
+fi
+
+json=$(jq --null-input --compact-output \
+  --argjson config "${config}" --argjson healthy "${health}" \
+  --arg database "${database}" --argjson tailscale "${tailscale}" \
+  --arg revision "${revision}" --argjson now "${now}" \
+  --argjson blob_count "${blob_count:-0}" --argjson blob_bytes "${blob_bytes:-0}" \
+  --argjson oldest "${oldest:-0}" \
+  --argjson blob_hits "$(counter blob_hits)" --argjson blob_uploads "$(counter blob_uploads)" \
+  --argjson pack_uploads "$(counter blob_pack_uploads)" \
+  --argjson action_hits "$(counter action_hits)" --argjson action_misses "$(counter action_misses)" \
+  --argjson action_commits "$(counter action_commits)" \
+  --argjson pool_idle "$(pool idle)" --argjson pool_in_use "$(pool in_use)" --argjson pool_max "${pool_max:-0}" \
+  '{healthy: $healthy, database: $database, version: $config.version, revision: $revision,
+    storage: {blobs: $blob_count, bytes: $blob_bytes,
+      limit_bytes: (($config.max_size_gib // 0) * 1073741824),
+      retention_days: ($config.retention_days // 0),
+      oldest_age_days: (if $oldest > 0 then ([($now - $oldest) / 86400 | floor, 0] | max) else null end)},
+    requests: {blob_hits: $blob_hits, blob_uploads: $blob_uploads, blob_pack_uploads: $pack_uploads,
+      action_hits: $action_hits, action_misses: $action_misses, action_commits: $action_commits,
+      action_hit_ratio: (if ($action_hits + $action_misses) > 0
+        then ($action_hits / ($action_hits + $action_misses)) else null end)},
+    database_pool: {idle: $pool_idle, in_use: $pool_in_use, max: $pool_max},
+    access: {tokens: $config.tokens,
+      # What anonymous clients can actually do, by the rules of the cache itself: the
+      # option only lets them write while there is no token.
+      anonymous_write: (($config.allow_anonymous // false) and ($config.tokens // 0) == 0),
+      anonymous_read: (if (($config.allow_anonymous // false) and ($config.tokens // 0) == 0) then ["*"]
+        else ($config.anonymous_read_namespaces // []) end)},
+    tailscale: $tailscale}')
+
+if [[ "${QUERY_STRING:-}" == *format=json* ]]; then
+  printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "${json}"
+  exit 0
+fi
+
+# jq does the formatting, so nothing in the facts reaches the page unescaped.
+printf 'Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
+jq --raw-output '
+  def esc: tostring | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;") | gsub("\""; "&quot;");
+  def size: if . >= 1073741824 then "\((. / 1073741824 * 100 | round) / 100) GiB"
+    elif . >= 1048576 then "\((. / 1048576 * 10 | round) / 10) MiB"
+    elif . >= 1024 then "\((. / 1024 | round)) KiB" else "\(.) B" end;
+  def pill(ok; text): "<span class=\"pill \(if ok then "ok" else "bad" end)\">\(text | esc)</span>";
+  def row(k; v): "<tr><th>\(k | esc)</th><td>\(v)</td></tr>";
+  . as $s |
+  ($s.storage.limit_bytes) as $limit |
+  ($s.storage.bytes) as $used |
+  (if $limit > 0 then ([($used / $limit * 100), 100] | min | round) else null end) as $pct |
+  "<!doctype html><html lang=\"en-GB\"><head><meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<meta http-equiv=\"refresh\" content=\"30\"><title>Mr Boxington cache</title>
+<style>
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+body { margin: 0; padding: 1rem; max-width: 40rem; }
+h1 { font-size: 1.3rem; margin: 0 0 1rem; } h2 { font-size: 1rem; margin: 1.5rem 0 .4rem; }
+table { border-collapse: collapse; width: 100%; } th { text-align: left; font-weight: normal; opacity: .7; width: 45%; }
+th, td { padding: .3rem 0; border-bottom: 1px solid rgba(128,128,128,.25); }
+.pill { padding: .1rem .6rem; border-radius: 1rem; color: #fff; font-size: .85rem; }
+.ok { background: #2e7d32; } .bad { background: #c62828; }
+.bar { height: .6rem; background: rgba(128,128,128,.25); border-radius: .3rem; overflow: hidden; margin-top: .3rem; }
+.bar > div { height: 100%; background: #1976d2; } .bar.full > div { background: #c62828; }
+small { opacity: .7; }
+</style></head><body>
+<h1>Mr Boxington cache \(pill($s.healthy; if $s.healthy then "healthy" else "not answering" end))</h1>
+<table>" +
+  row("Version"; "\($s.version | esc)\(if $s.revision != "" then " <small>(upstream \($s.revision[0:9] | esc))</small>" else "" end)") +
+  row("Database"; if $s.database == "up" then pill(true; "up")
+    elif $s.database == "external" then "<small>external, not checked</small>"
+    else pill(false; $s.database) end) +
+  "</table>
+<h2>Storage</h2><table>" +
+  row("Blobs"; "\($s.storage.blobs)") +
+  row("Used"; "\($used | size)\(if $limit > 0 then " of \($limit | size) <div class=\"bar\(if $pct >= 95 then " full" else "" end)\"><div style=\"width:\($pct)%\"></div></div>" else " <small>(no limit)</small>" end)") +
+  row("Oldest blob"; if $s.storage.oldest_age_days == null then "none" else "\($s.storage.oldest_age_days) days\(if $s.storage.retention_days > 0 then " <small>(kept for \($s.storage.retention_days))</small>" else "" end)" end) +
+  "</table>
+<h2>Since the app started</h2><table>" +
+  row("Task results found"; "\($s.requests.action_hits)\(if $s.requests.action_hit_ratio != null then " <small>(\($s.requests.action_hit_ratio * 1000 | round / 10)% of lookups)</small>" else "" end)") +
+  row("Task results missed"; "\($s.requests.action_misses)") +
+  row("Task results stored"; "\($s.requests.action_commits)") +
+  row("Blobs served"; "\($s.requests.blob_hits)") +
+  row("Blobs uploaded"; "\($s.requests.blob_uploads)") +
+  "</table>
+<h2>Database connections</h2><table>" +
+  row("In use / idle / limit"; "\($s.database_pool.in_use) / \($s.database_pool.idle) / \($s.database_pool.max)") +
+  "</table>
+<h2>Access</h2><table>" +
+  row("Tokens"; "\($s.access.tokens)") +
+  row("Anonymous clients"; if $s.access.anonymous_write then "read and write everything"
+    elif ($s.access.anonymous_read | length) > 0 then "read \($s.access.anonymous_read | map(esc) | join(", "))"
+    else "none" end) +
+  "</table>
+<h2>Tailscale</h2><table>" +
+  (if $s.tailscale == null then row("State"; "<small>not configured</small>")
+  else row("State"; pill($s.tailscale.state == "Running" and $s.tailscale.online; $s.tailscale.state))
+    + (if $s.tailscale.name != "" then row("Name"; $s.tailscale.name | esc) else "" end)
+    + (if ($s.tailscale.health | length) > 0 then row("Warnings"; $s.tailscale.health | map(esc) | join("<br>")) else "" end)
+  end) +
+  "</table>
+<p><small>Refreshes every 30 seconds. Counts restart with the app. <a href=\"?format=json\">JSON</a></small></p>
+</body></html>"
+' <<< "${json}"

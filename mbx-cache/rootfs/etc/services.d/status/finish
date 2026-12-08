@@ -1,0 +1,7 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# The status page is a convenience: if it stops, the cache should carry on, so
+# unlike the other services this doesn't stop the app.
+if [[ "$1" -ne 0 && "$1" -ne 256 ]]; then
+  bashio::log.warning "The status page stopped with status $1"
+fi
