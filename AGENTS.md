@@ -60,6 +60,18 @@ British English, in code, comments, docs and commit messages.
   is in `/data/tailscale`, excluded from backups so a restore never duplicates a
   node. mbx refuses to send a token over plain HTTP except to loopback, so HTTPS is the default. No key means the service idles. Nobody has joined a real tailnet with it
   yet.
+- **The app is on the host's network**, so that tailscaled can reach the router's
+  UPnP/NAT-PMP/PCP and a runner behind a hard NAT can connect directly rather than
+  by DERP. Hence no `ports` (they'd be ignored), a fixed `tailscale_port` (41642,
+  not 41641, which the official Tailscale app uses; userspace networking means
+  no `tailscale0` or state shared with it either), and `ingress_port: 0` so the
+  Supervisor picks a free port, which `status/run` reads with
+  `bashio::addon.ingress_port` (the smoke test's stand-in answers it).
+  The cache binds loopback unless `listen_on_network` (so no `watchdog`, which
+  connects from outside; the `liveness` service polls `/v1/status` and restarts the
+  cache with `s6-svc`, and halts the app if that fails: a kill reaches `finish` as 256, which
+  it treats as deliberate), and `tailscale/run` serves only once `/v1/status`
+  answers, since 8080 on loopback is the host's. PostgreSQL stays on its unix socket. None of it has run on a real host yet.
 - **Stopping PostgreSQL** uses SIGINT (`down-signal`), which is its fast
   shutdown; SIGTERM waits for clients, and the cache holds connections open.
 - **Builds are musl** (`rust:alpine`), to run on the base's Alpine. It's compiled

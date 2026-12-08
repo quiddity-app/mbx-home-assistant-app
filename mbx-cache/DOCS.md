@@ -2,8 +2,10 @@
 
 This runs the reference cache server for [Mr Boxington](https://mr-boxington.jdx.dev/)
 (`mbx`) and mise's task cache. It listens on port 8080 of your Home Assistant
-host, and keeps its metadata in a PostgreSQL that the app runs itself and its
-blobs on disk, both in the app's data.
+host if **Listen on the network** is on (the app is on the host's network, so
+the port must be free there), and otherwise on loopback only. It keeps its
+metadata in a PostgreSQL that the app runs itself and its blobs on disk, both in
+the app's data.
 
 ## Letting clients in
 
@@ -57,8 +59,45 @@ userspace networking, so it serves the cache and nothing else, and reaches
 nothing of your home network. Its identity lives in the app's data and is not
 backed up, so a restored app joins as a new node.
 
-You can stop publishing port 8080 on the host under the app's Network settings
-once everything uses the tailnet.
+### Making the connection direct
+
+A runner is usually behind a NAT that gives it a different public address for
+every destination, so it can only reach the app directly if the app is at an
+address that stays put. Otherwise Tailscale falls back to a relay (DERP), and a
+build cache over a relay can be slower than no cache. So the app runs on the
+host's network, which lets the node ask your router to forward a UDP port
+(UPnP, NAT-PMP or PCP, all of which tailscaled tries), and listens on a fixed
+one: **Tailscale UDP port**, 41642 by default. It isn't 41641, which Tailscale's
+own app uses, so both can run on one host; this node is in userspace networking
+and doesn't touch that one's `tailscale0` or its state.
+
+If the router doesn't forward it by itself, forward that UDP port to your Home
+Assistant host by hand (or allow it through the firewall, if the host has a
+public address). The port must be free on the host. The status panel's Tailscale
+section lists the port, and whether each active peer is **direct** or **relayed**.
+
+To check from a runner, after joining the tailnet:
+
+```sh
+tailscale ping --until-direct --timeout=30s mbx-cache
+tailscale status | grep mbx-cache   # "direct <ip>:<port>" or "relay <region>"
+tailscale netcheck                  # "PortMapping" and "MappingVariesByDestIP"
+```
+
+`tailscale ping` shows `via DERP(...)` at first, and `via <ip>:<port>` once a
+direct path is found, which can take a few seconds. A runner that stays on
+`DERP` after 30 seconds can't reach the port: check the forward, and that no
+firewall blocks UDP. `netcheck` on the runner shows whether *its* side is hard
+NAT (`MappingVariesByDestIP: true`), which is the case this is for.
+
+Being on the host's network also means port 8080 is the host's. By default the
+cache listens on loopback only, which is all the tailnet needs (the node serves
+it from there, and only once the cache answers). Turn on **Listen on the
+network** for clients that connect to the host directly, and then use **Tokens**
+and a firewall if the network isn't one you trust. The port must be free either
+way. With the option off Home Assistant's watchdog can't reach the cache, so the
+app checks on it itself: if `/v1/status` goes a minute without answering, it
+restarts the cache, and if that doesn't help, stops the app.
 
 ## Storage and limits
 
@@ -82,10 +121,9 @@ and the state of the Tailscale node. Only Home Assistant's ingress can reach it.
 Add `?format=json` to the panel's address for the same facts as JSON.
 
 For graphs and automations, the cache publishes Prometheus metrics at
-`http://<host>:8080/metrics` (the counts are `mbx_cache_action_hits_total` and
+`http://<host>:8080/metrics`, with **Listen on the network** on (the counts are `mbx_cache_action_hits_total` and
 friends), which Prometheus, or Home Assistant's `rest` sensor, can read. They
-need no token. The app's watchdog uses `/v1/status`, so Home Assistant restarts
-the app if the cache stops answering.
+need no token.
 
 ## Backups
 

@@ -1,0 +1,7 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# The check is a convenience: if it stops, the cache is no worse off than it
+# would be without it, so it mustn't take the app down.
+if [[ "$1" -ne 0 && "$1" -ne 256 ]]; then
+  bashio::log.warning "The liveness check stopped with status $1; the cache is no longer watched"
+fi

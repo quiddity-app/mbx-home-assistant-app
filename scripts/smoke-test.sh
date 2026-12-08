@@ -39,6 +39,10 @@ docker network create "${network}" > /dev/null
 
 # The Supervisor, answering for the app's options.
 mkdir -p "${scratch}/www/addons/self/options"
+# Ingress's port is the Supervisor's to choose (`ingress_port: 0`), so the app
+# asks for it; the stand-in gives one.
+printf '{"result": "ok", "data": {"ingress_port": 8099, "version": "test"}}\n' \
+  > "${scratch}/www/addons/self/info"
 docker run --detach --name "supervisor-${run}" --network "${network}" \
   --network-alias supervisor --volume "${scratch}/www:/www:ro" \
   --entrypoint httpd "${image}" -f -p 80 -h /www > /dev/null
@@ -117,7 +121,7 @@ path="/v1/blobs/sha256/${hash}/${size}"
 auth=(--header "Authorization: Bearer secret" --header "Mbx-Cache-Namespace: acme/app")
 
 echo "== No tokens: the app says so"
-options '{"tokens": [], "allow_anonymous": false, "anonymous_read_namespaces": [], "database_url": "", "max_size_gib": 1, "retention_days": 1, "tailscale_auth_key": "", "tailscale_hostname": "mbx-cache", "tailscale_https": true, "log_level": "info"}'
+options '{"tokens": [], "allow_anonymous": false, "anonymous_read_namespaces": [], "database_url": "", "max_size_gib": 1, "retention_days": 1, "tailscale_auth_key": "", "tailscale_hostname": "mbx-cache", "listen_on_network": false, "tailscale_https": true, "tailscale_port": 41642, "log_level": "info"}'
 start bare "${data}"
 wait_for bare "No tokens are configured"
 wait_for bare "not on a tailnet"
@@ -125,7 +129,7 @@ wait_up bare
 stop bare
 
 echo "== A token: refused without it, accepted with it"
-options '{"tokens": [{"token": "secret", "read": ["acme/*"], "write": ["acme/app"]}], "allow_anonymous": false, "anonymous_read_namespaces": [], "database_url": "", "max_size_gib": 1, "retention_days": 1, "tailscale_auth_key": "", "tailscale_hostname": "mbx-cache", "tailscale_https": true, "log_level": "info"}'
+options '{"tokens": [{"token": "secret", "read": ["acme/*"], "write": ["acme/app"]}], "allow_anonymous": false, "anonymous_read_namespaces": [], "database_url": "", "max_size_gib": 1, "retention_days": 1, "tailscale_auth_key": "", "tailscale_hostname": "mbx-cache", "listen_on_network": false, "tailscale_https": true, "tailscale_port": 41642, "log_level": "info"}'
 start serving "${data}"
 wait_up serving
 [[ $(code serving "${path}" --request PUT --data "${blob}" --header "Mbx-Cache-Namespace: acme/app") == 401 ]] \

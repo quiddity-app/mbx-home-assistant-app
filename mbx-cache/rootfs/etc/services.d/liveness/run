@@ -1,0 +1,49 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# The Supervisor's watchdog can't reach the cache, which listens on loopback
+# unless it is asked to listen on the network, so the app checks on it itself:
+# if /v1/status stops answering for a minute, the cache is asked to stop (which
+# s6 answers by starting it again), and if that doesn't clear it, the app is
+# stopped, so that Home Assistant shows it as stopped and not as hung.
+
+readonly SERVICE=/run/service/mbx-cache
+readonly INTERVAL=15
+readonly LIMIT=4
+
+answers() {
+  curl --silent --fail --max-time 5 --output /dev/null \
+    --header "Mbx-Cache-Protocol: 1" http://127.0.0.1:8080/v1/status
+}
+
+# The cache answers only once its database is up, which can take a while.
+for _ in $(seq 1 120); do
+  answers && break
+  sleep 1
+done
+
+failures=0
+restarted=false
+while true; do
+  sleep "${INTERVAL}"
+  if answers; then
+    failures=0
+    restarted=false
+    continue
+  fi
+  failures=$((failures + 1))
+  [[ "${failures}" -ge "${LIMIT}" ]] || continue
+  failures=0
+  if [[ "${restarted}" == true ]]; then
+    # A kill reaches the cache's `finish` as a signal (256), which it takes for a
+    # stop on purpose and so would only start the cache again: halting is explicit.
+    bashio::log.error "The cache is still not answering after a restart; stopping the app"
+    s6-svc -k "${SERVICE}"
+    /run/s6/basedir/bin/halt
+  else
+    bashio::log.warning "The cache has not answered /v1/status for a minute; restarting it"
+    s6-svc -t "${SERVICE}"
+    restarted=true
+  fi
+  # Time to come back up before it is judged again.
+  sleep 60
+done

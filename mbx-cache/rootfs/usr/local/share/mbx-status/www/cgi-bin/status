@@ -65,9 +65,13 @@ tailscale=null
 if [[ $(jq -r '.tailscale // false' <<< "${config}") == true ]]; then
   tailscale=$(tailscale --socket /run/tailscale/tailscaled.sock status --json 2> /dev/null \
     | jq --compact-output '{state: .BackendState, name: (.Self.DNSName // "" | rtrimstr(".")),
-        online: (.Self.Online // false), health: (.Health // [])}' 2> /dev/null) \
-    || tailscale='{"state":"Unreachable","name":"","online":false,"health":[]}'
-  [[ -n "${tailscale}" ]] || tailscale='{"state":"Unreachable","name":"","online":false,"health":[]}'
+        online: (.Self.Online // false), health: (.Health // []),
+        # How active peers reach the node: a CurAddr means a direct path, and
+        # otherwise it is going through the relay named in Relay (or none yet).
+        peers: [(.Peer // {}) | to_entries[].value | select(.Active // false)
+          | {name: (.HostName // ""), direct: ((.CurAddr // "") != ""), relay: (.Relay // "")}]}' 2> /dev/null) \
+    || tailscale='{"state":"Unreachable","name":"","online":false,"health":[],"peers":[]}'
+  [[ -n "${tailscale}" ]] || tailscale='{"state":"Unreachable","name":"","online":false,"health":[],"peers":[]}'
 fi
 
 json=$(jq --null-input --compact-output \
@@ -97,7 +101,7 @@ json=$(jq --null-input --compact-output \
       anonymous_write: (($config.allow_anonymous // false) and ($config.tokens // 0) == 0),
       anonymous_read: (if (($config.allow_anonymous // false) and ($config.tokens // 0) == 0) then ["*"]
         else ($config.anonymous_read_namespaces // []) end)},
-    tailscale: $tailscale}')
+    tailscale: (if $tailscale == null then null else $tailscale + {port: $config.tailscale_port} end)}')
 
 if [[ "${QUERY_STRING:-}" == *format=json* ]]; then
   printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "${json}"
@@ -164,6 +168,10 @@ small { opacity: .7; }
   (if $s.tailscale == null then row("State"; "<small>not configured</small>")
   else row("State"; pill($s.tailscale.state == "Running" and $s.tailscale.online; $s.tailscale.state))
     + (if $s.tailscale.name != "" then row("Name"; $s.tailscale.name | esc) else "" end)
+    + row("UDP port"; "\($s.tailscale.port)")
+    + (if ($s.tailscale.peers | length) > 0 then
+        row("Active peers"; $s.tailscale.peers | map("\(.name | esc): " + (if .direct then "direct" else "relayed" + (if .relay != "" then " via \(.relay | esc)" else "" end) end)) | join("<br>"))
+      else "" end)
     + (if ($s.tailscale.health | length) > 0 then row("Warnings"; $s.tailscale.health | map(esc) | join("<br>")) else "" end)
   end) +
   "</table>

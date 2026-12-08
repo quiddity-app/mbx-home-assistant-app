@@ -25,5 +25,13 @@ if [[ "${MBX_CACHE_TOKENS_JSON}" == '[]' && "${MBX_CACHE_ALLOW_ANONYMOUS}" != tr
   bashio::log.warning "No tokens are configured, so nothing can use the cache yet."
 fi
 
-bashio::log.info "Starting the cache"
+# The app is on the host's network, so what the cache listens on is the host's:
+# loopback unless the options say that other machines may connect.
+if bashio::config.true 'listen_on_network'; then
+  export MBX_CACHE_LISTEN=0.0.0.0:8080
+else
+  export MBX_CACHE_LISTEN=127.0.0.1:8080
+fi
+
+bashio::log.info "Starting the cache on ${MBX_CACHE_LISTEN}"
 exec mbx-cache
