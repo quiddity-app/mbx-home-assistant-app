@@ -21,4 +21,4 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    - uses: andrewaylett/pre-commit-action@d823a86106ca152c1ed1c8d1fe74dfb61cf1b994 # v4.7.0-11
+    - uses: andrewaylett/pre-commit-action@ff68e241ac52fd9040e75e9de487e10946e2b2c6 # v4.7.0-19
