@@ -3,7 +3,7 @@
 [tools]
 jactionlint = "v2.7.2"
 shellcheck = "0.12.0"
-hadolint = "2.16.1"
+hadolint = "2.17.0"
 pinact = "5.0.2"
 
 [tasks.build]
