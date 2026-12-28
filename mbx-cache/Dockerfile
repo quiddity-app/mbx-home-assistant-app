@@ -9,7 +9,7 @@ ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24@sha256:5021aac8a4b7f2a1397e23a97
 ARG MBX_CACHE_REF=fb60d4f022d2d198f53b0b2aee92a330dfb74b18
 
 # Musl, so that what is built here runs on the base's Alpine.
-FROM rust:1.100-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS build
+FROM rust:1.101-alpine3.24@sha256:b8bfd7871553ed67cdd0e5bf4da0aaa8d4ad5195ea9e1f267afcbf57a4878dbd AS build
 ARG MBX_CACHE_REF
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 # hadolint ignore=DL3018
