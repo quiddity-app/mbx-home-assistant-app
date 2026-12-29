@@ -1,6 +1,6 @@
 # The base is Home Assistant's own, which brings bashio and the s6 overlay that
 # supervises the services in rootfs/etc/services.d.
-ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24@sha256:5021aac8a4b7f2a1397e23a9749dfe9f736463ffa471df6b200216c68d530fe6
+ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24@sha256:79952bf1e1155b2b2480898792a3168a133bc4c094ed5c0bf343fc2a0d06f858
 
 FROM ${BUILD_FROM}
 # Nothing is built here: nginx's own proxy cache does the work, from Alpine's
